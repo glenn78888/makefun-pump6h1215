@@ -9,26 +9,36 @@ import {
 
 const MIN_QUAL_BUY_LAMPORTS = 10_000_000n;
 const SAFE_MIN_BUY_LAMPORTS = 11_500_000n;
-const MAX_SINGLE_BUY_LAMPORTS = 1_500_000_000n;
 
-// Core Absorption Engine (Tier 1) parameters — center of the validated plateau
+// Core Mature Decentralized Supply-Absorption Engine (Tier 1)
 const CORE_MIN_AGE = 150;
 const CORE_MIN_RQ = 8n * LAMPORTS_PER_SOL;
 const CORE_MAX_RQ = 80n * LAMPORTS_PER_SOL;
+const CORE_SCALE_MAX_RQ = 78n * LAMPORTS_PER_SOL;
 const CORE_MAX_TOP3 = 0.32;
 const CORE_MAX_SNIPER = 0.15;
 const CORE_MIN_BUYERS_3S = 3;
 const CORE_MIN_SELL_3S = 1_500_000_000n; // 1.5 SOL sold in last 3 slots
 const CORE_MAX_DROP_6S = 0.14;
 const CORE_HOLD_SLOTS = 200;
+const CORE_MAX_TRANCHES = 5;
+const CORE_SCALE_WINDOW_SLOTS = 30;
+const CORE_MAX_CHASE_MULT = 1.12;
+const CORE_MAX_POS_EQUITY_BPS = 3000n; // Max 30% of current equity per core position
 
-// Secondary Guardrail Diversification Engine (Tier 2) parameters
-const TARGET_QUAL_MINTS = 26;
-const GUARD_MIN_AGE = 45;
+// Drawdown risk throttles (far below the 50% competition cap)
+const DD_REDUCE_THRESHOLD = 0.14;
+const DD_PAUSE_SCALE_THRESHOLD = 0.22;
+
+// Secondary Guardrail Diversification Engine (Tier 2)
+const TARGET_QUAL_MINTS = 24;
+const GUARD_URGENT_ELAPSED_SEC = 13_500; // 3.75h into a 6h window (deterministic chain block_time)
+const GUARD_MIN_AGE = 60;
 const GUARD_MIN_RQ = 2n * LAMPORTS_PER_SOL;
 const GUARD_MAX_RQ = 75n * LAMPORTS_PER_SOL;
-const GUARD_MAX_TOP3 = 0.45;
+const GUARD_MAX_TOP3 = 0.42;
 const GUARD_MAX_SNIPER = 0.25;
+const GUARD_MIN_SELL_3S = 400_000_000n;
 const GUARD_HOLD_SLOTS = 8;
 
 interface RecentTrade {
@@ -49,7 +59,17 @@ interface MintTrack {
   recent: RecentTrade[];
   enteredCore: boolean;
   enteredGuard: boolean;
-  lastExitSlot: number;
+}
+
+interface ScalePlan {
+  mint: Pubkey;
+  startSlot: number;
+  maxTranches: number;
+  sentTranches: number;
+  lastSentSlot: number;
+  entryPrice: number;
+  targetPosLamports: bigint;
+  sentLamports: bigint;
 }
 
 interface OpenMeta {
@@ -60,12 +80,20 @@ interface OpenMeta {
   sellAttempts: number;
 }
 
+interface PendingBuyInfo {
+  tier: 'core' | 'guard';
+  mint: Pubkey;
+  quoteLamports: bigint;
+}
+
 interface Candidate {
   mint: Pubkey;
   tier: 'core' | 'guard';
   score: number;
   spendLamports: bigint;
   maxSlippageBps: number;
+  maxTranches: number;
+  entryPrice: number;
 }
 
 function priceFromReserves(vq: bigint, vt: bigint): number {
@@ -73,12 +101,30 @@ function priceFromReserves(vq: bigint, vt: bigint): number {
   return Number(vq) / Number(vt);
 }
 
+function estimateEquityLamports(state: BotState): bigint {
+  let equity = state.cash;
+  for (const [mint, pos] of state.positions) {
+    const curve = state.curves.get(mint);
+    if (!curve || curve.virtual_token_reserves <= 0n || pos.token_amount <= 0n) continue;
+    const rawOut = (pos.token_amount * curve.virtual_quote_reserves) / (curve.virtual_token_reserves + pos.token_amount);
+    const cappedOut = rawOut > curve.real_quote_reserves ? curve.real_quote_reserves : rawOut;
+    const netOut = (cappedOut * 9875n) / 10_000n;
+    if (netOut > state.txFeeLamports()) {
+      equity += netOut - state.txFeeLamports();
+    }
+  }
+  return equity;
+}
+
 function createStrategy() {
   const tracks = new Map<Pubkey, MintTrack>();
   const openMeta = new Map<Pubkey, OpenMeta>();
-  const pendingBuyTier = new Map<string, 'core' | 'guard'>();
+  const scalePlans = new Map<Pubkey, ScalePlan>();
+  const pendingBuyInfo = new Map<string, PendingBuyInfo>();
   const qualifiedMints = new Set<Pubkey>();
-  let totalBatches = 0;
+  let firstBlockTime: number | null = null;
+  let latestBlockTime: number | null = null;
+  let peakEquity = 0n;
 
   function computeHolderMetrics(tr: MintTrack, curRealTokens: bigint): { top3: number; sniperShare: number; holders: number } {
     const heldTotal = tr.initRealTokens > curRealTokens ? Number(tr.initRealTokens - curRealTokens) : 1;
@@ -122,24 +168,41 @@ function createStrategy() {
 
   function processFills(state: BotState, batch: Batch): void {
     for (const fill of batch.fills) {
-      const tier = pendingBuyTier.get(fill.client_id);
-      if (tier !== undefined) pendingBuyTier.delete(fill.client_id);
+      const info = pendingBuyInfo.get(fill.client_id);
+      if (info !== undefined) pendingBuyInfo.delete(fill.client_id);
 
-      if (fill.side === 'buy' && fill.status === 'filled') {
-        const paid = BigInt(fill.quote_lamports);
-        const existing = openMeta.get(fill.mint);
-        if (existing) {
-          existing.boughtLamports += paid;
-        } else {
-          const resolvedTier = tier ?? 'guard';
-          const hold = resolvedTier === 'core' ? CORE_HOLD_SLOTS : GUARD_HOLD_SLOTS;
-          openMeta.set(fill.mint, {
-            tier: resolvedTier,
-            openedSlot: fill.slot,
-            targetExitSlot: fill.slot + hold,
-            boughtLamports: paid,
-            sellAttempts: 0,
-          });
+      if (fill.side === 'buy') {
+        if (fill.status === 'filled') {
+          const paid = BigInt(fill.quote_lamports);
+          const existing = openMeta.get(fill.mint);
+          if (existing) {
+            existing.boughtLamports += paid;
+          } else {
+            const resolvedTier = info?.tier ?? 'guard';
+            const hold = resolvedTier === 'core' ? CORE_HOLD_SLOTS : GUARD_HOLD_SLOTS;
+            openMeta.set(fill.mint, {
+              tier: resolvedTier,
+              openedSlot: fill.slot,
+              targetExitSlot: fill.slot + hold,
+              boughtLamports: paid,
+              sellAttempts: 0,
+            });
+            const tr = tracks.get(fill.mint);
+            if (tr) {
+              if (resolvedTier === 'core') tr.enteredCore = true;
+              else tr.enteredGuard = true;
+            }
+          }
+        } else if (info && info.tier === 'core') {
+          // Reclaim tranche budget if a buy failed or was rejected
+          const plan = scalePlans.get(fill.mint);
+          if (plan) {
+            plan.sentLamports = plan.sentLamports > info.quoteLamports ? plan.sentLamports - info.quoteLamports : 0n;
+            if (plan.sentTranches > 0) plan.sentTranches--;
+            if (plan.sentTranches === 0 && !state.positions.has(fill.mint)) {
+              scalePlans.delete(fill.mint);
+            }
+          }
         }
       } else if (fill.side === 'sell' && fill.status === 'filled') {
         const pos = state.positions.get(fill.mint);
@@ -149,8 +212,7 @@ function createStrategy() {
             qualifiedMints.add(fill.mint);
           }
           openMeta.delete(fill.mint);
-          const tr = tracks.get(fill.mint);
-          if (tr) tr.lastExitSlot = fill.slot;
+          scalePlans.delete(fill.mint);
         }
       }
     }
@@ -159,6 +221,10 @@ function createStrategy() {
   function ingestEvents(batch: Batch): Set<Pubkey> {
     const activeMints = new Set<Pubkey>();
     for (const ev of batch.events) {
+      if (ev.block_time !== null) {
+        if (firstBlockTime === null) firstBlockTime = ev.block_time;
+        latestBlockTime = ev.block_time;
+      }
       if (ev.event === 'CreateEvent') {
         tracks.set(ev.mint, {
           mint: ev.mint,
@@ -170,7 +236,6 @@ function createStrategy() {
           recent: [],
           enteredCore: false,
           enteredGuard: false,
-          lastExitSlot: -1,
         });
       } else if (ev.event === 'TradeEvent') {
         const tr = tracks.get(ev.mint);
@@ -198,7 +263,7 @@ function createStrategy() {
       }
     }
 
-    // Prune sliding windows for mints active in this slot
+    // Prune sliding trade window older than 12 slots
     const cutoff = batch.slot - 12;
     for (const mint of activeMints) {
       const tr = tracks.get(mint);
@@ -215,16 +280,19 @@ function createStrategy() {
 
   return {
     onBatch(state: BotState, batch: Batch): OrderInput[] {
-      totalBatches++;
       processFills(state, batch);
       const activeMints = ingestEvents(batch);
+
+      const equity = estimateEquityLamports(state);
+      if (equity > peakEquity) peakEquity = equity;
+      const curDrawdown = peakEquity > 0n ? Number(peakEquity - equity) / Number(peakEquity) : 0;
 
       const orders: OrderInput[] = [];
       const maxOrders = state.hello.caps.max_orders_per_batch;
       const txFee = state.txFeeLamports();
       let freeCash = state.freeCashLamports();
 
-      // 1. Evaluate exits first (deterministic mint order)
+      // 1. Evaluate due exits first (deterministic mint order)
       const heldMints = [...state.positions.keys()].sort();
       for (const mint of heldMints) {
         if (orders.length >= maxOrders) break;
@@ -239,6 +307,7 @@ function createStrategy() {
           const attempts = meta ? meta.sellAttempts : 0;
           const slipBps = attempts === 0 ? 3500 : 6000;
           if (meta) meta.sellAttempts++;
+          scalePlans.delete(mint);
           orders.push({
             side: 'sell',
             mint,
@@ -249,19 +318,70 @@ function createStrategy() {
         }
       }
 
-      // 2. Evaluate new entries
+      // 2. Sequential scale-in tranches on confirmed Core positions
+      const scaleKeys = [...scalePlans.keys()].sort();
+      for (const mint of scaleKeys) {
+        if (orders.length >= maxOrders) break;
+        const plan = scalePlans.get(mint)!;
+        const curve = state.curves.get(mint);
+        if (
+          !curve ||
+          curve.complete ||
+          batch.slot - plan.startSlot > CORE_SCALE_WINDOW_SLOTS ||
+          plan.sentTranches >= plan.maxTranches
+        ) {
+          scalePlans.delete(mint);
+          continue;
+        }
+        if (curDrawdown >= DD_PAUSE_SCALE_THRESHOLD) continue;
+        if (batch.slot <= plan.lastSentSlot) continue;
+        // Wait for the previous tranche fill to land before adding the next slice
+        if (hasPendingOrder(state, mint)) continue;
+        if (!state.positions.has(mint)) {
+          scalePlans.delete(mint);
+          continue;
+        }
+        if (curve.real_quote_reserves > CORE_SCALE_MAX_RQ) continue;
+
+        const curPrice = priceFromReserves(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+        if (plan.entryPrice > 0 && curPrice > plan.entryPrice * CORE_MAX_CHASE_MULT) continue;
+
+        const maxBuy = (state.maxBuyLamports(mint) * 96n) / 100n;
+        const room = plan.targetPosLamports > plan.sentLamports ? plan.targetPosLamports - plan.sentLamports : 0n;
+        const spend = maxBuy < room ? maxBuy : room;
+        if (spend < SAFE_MIN_BUY_LAMPORTS || freeCash < spend + txFee * 2n) continue;
+
+        const clientId = state.clientId();
+        pendingBuyInfo.set(clientId, { tier: 'core', mint, quoteLamports: spend });
+        plan.sentTranches++;
+        plan.sentLamports += spend;
+        plan.lastSentSlot = batch.slot;
+        orders.push({
+          side: 'buy',
+          client_id: clientId,
+          mint,
+          quote_lamports: spend,
+          max_slippage_bps: 900,
+        });
+        freeCash -= spend + txFee;
+      }
+
+      // 3. Evaluate new entries
       const maxOpen = state.hello.caps.max_open_positions;
       let committedOpen = state.committedPositionCount();
-      if (committedOpen >= maxOpen || orders.length >= maxOrders) {
+      if (orders.length >= maxOrders) {
         return orders;
       }
 
+      const elapsedSec = firstBlockTime !== null && latestBlockTime !== null ? latestBlockTime - firstBlockTime : 0;
       const needGuardrail = qualifiedMints.size + openMeta.size < TARGET_QUAL_MINTS;
+      const urgentGuardrail = needGuardrail && elapsedSec >= GUARD_URGENT_ELAPSED_SEC;
+      const maxPosLamports = (equity * CORE_MAX_POS_EQUITY_BPS) / 10_000n;
       const candidates: Candidate[] = [];
 
       const sortedActive = [...activeMints].sort();
       for (const mint of sortedActive) {
-        if (state.positions.has(mint) || hasPendingOrder(state, mint)) continue;
+        if (state.positions.has(mint) || hasPendingOrder(state, mint) || scalePlans.has(mint)) continue;
         const tr = tracks.get(mint);
         const curve = state.curves.get(mint);
         if (!tr || !curve || curve.complete || tr.recent.length === 0) continue;
@@ -271,7 +391,6 @@ function createStrategy() {
         const maxBuy = (state.maxBuyLamports(mint) * 98n) / 100n;
         if (maxBuy < SAFE_MIN_BUY_LAMPORTS) continue;
 
-        // Compute 3-slot & 6-slot microstructure statistics
         let sell3s = 0n;
         let buy3s = 0n;
         const buyers3s = new Set<Pubkey>();
@@ -308,59 +427,116 @@ function createStrategy() {
         ) {
           const hm = computeHolderMetrics(tr, curve.real_token_reserves);
           if (hm.top3 <= CORE_MAX_TOP3 && hm.sniperShare <= CORE_MAX_SNIPER) {
-            const spend = maxBuy > MAX_SINGLE_BUY_LAMPORTS ? MAX_SINGLE_BUY_LAMPORTS : maxBuy;
-            const score = 100 + Number(rq) / 1e9 + (1 - hm.top3) * 10 + buyers3s.size;
-            candidates.push({
-              mint,
-              tier: 'core',
-              score,
-              spendLamports: spend,
-              maxSlippageBps: 900,
-            });
-            continue;
+            const spend = maxBuy > maxPosLamports ? maxPosLamports : maxBuy;
+            if (spend >= SAFE_MIN_BUY_LAMPORTS) {
+              const effTranches =
+                curDrawdown >= DD_PAUSE_SCALE_THRESHOLD
+                  ? 1
+                  : curDrawdown >= DD_REDUCE_THRESHOLD
+                    ? 2
+                    : CORE_MAX_TRANCHES;
+              const score = 100 + Number(rq) / 1e9 + (1 - hm.top3) * 10 + buyers3s.size;
+              candidates.push({
+                mint,
+                tier: 'core',
+                score,
+                spendLamports: spend,
+                maxSlippageBps: 900,
+                maxTranches: effTranches,
+                entryPrice: curPrice,
+              });
+              continue;
+            }
           }
         }
 
-        // Tier 2: Low-drag Guardrail Diversification (only while building toward 20+ qualifying mints)
-        if (
-          needGuardrail &&
-          !tr.enteredCore &&
-          !tr.enteredGuard &&
-          age >= GUARD_MIN_AGE &&
-          rq >= GUARD_MIN_RQ &&
-          rq <= GUARD_MAX_RQ &&
-          buyers3s.size >= 2 &&
-          buy3s >= 250_000_000n &&
-          drop6s <= 0.08 &&
-          totalBatches % 3 === 0
-        ) {
-          const hm = computeHolderMetrics(tr, curve.real_token_reserves);
-          if (hm.top3 <= GUARD_MAX_TOP3 && hm.sniperShare <= GUARD_MAX_SNIPER && hm.holders >= 15) {
-            const score = 10 + (1 - hm.top3) * 5 + Number(rq) / 1e10;
-            candidates.push({
-              mint,
-              tier: 'guard',
-              score,
-              spendLamports: SAFE_MIN_BUY_LAMPORTS,
-              maxSlippageBps: 600,
-            });
+        // Tier 2: Relaxed Absorption Guardrail Diversification (with late-window deterministic fallback)
+        if (needGuardrail && !tr.enteredCore && !tr.enteredGuard) {
+          const relaxedAbsorb =
+            age >= GUARD_MIN_AGE &&
+            rq >= GUARD_MIN_RQ &&
+            rq <= GUARD_MAX_RQ &&
+            buyers3s.size >= 2 &&
+            sell3s >= GUARD_MIN_SELL_3S &&
+            drop6s <= CORE_MAX_DROP_6S;
+          const lateFallback =
+            urgentGuardrail &&
+            age >= 30 &&
+            rq >= 1_500_000_000n &&
+            rq <= GUARD_MAX_RQ &&
+            buyers3s.size >= 1 &&
+            buy3s >= 150_000_000n &&
+            drop6s <= 0.08;
+          if (relaxedAbsorb || lateFallback) {
+            const hm = computeHolderMetrics(tr, curve.real_token_reserves);
+            const maxT3 = lateFallback && !relaxedAbsorb ? 0.5 : GUARD_MAX_TOP3;
+            const maxSn = lateFallback && !relaxedAbsorb ? 0.3 : GUARD_MAX_SNIPER;
+            if (hm.top3 <= maxT3 && hm.sniperShare <= maxSn && hm.holders >= 12) {
+              const score = (relaxedAbsorb ? 20 : 5) + (1 - hm.top3) * 5 + Number(rq) / 1e10;
+              candidates.push({
+                mint,
+                tier: 'guard',
+                score,
+                spendLamports: SAFE_MIN_BUY_LAMPORTS,
+                maxSlippageBps: 700,
+                maxTranches: 1,
+                entryPrice: curPrice,
+              });
+            }
           }
         }
       }
 
       candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0));
 
+      // If slots are full and a high-conviction Core candidate arrived, proactively close a Tier-2 guard position
+      if (committedOpen >= maxOpen && candidates.some((c) => c.tier === 'core') && orders.length < maxOrders) {
+        for (const mint of heldMints) {
+          if (orders.length >= maxOrders || freeCash < txFee) break;
+          const meta = openMeta.get(mint);
+          const pos = state.positions.get(mint);
+          const curve = state.curves.get(mint);
+          if (
+            meta?.tier === 'guard' &&
+            pos &&
+            pos.token_amount > 0n &&
+            curve &&
+            !curve.complete &&
+            !hasPendingOrder(state, mint, 'sell') &&
+            !orders.some((o) => o.side === 'sell' && o.mint === mint)
+          ) {
+            meta.sellAttempts++;
+            orders.push({
+              side: 'sell',
+              mint,
+              token_amount: pos.token_amount,
+              max_slippage_bps: 3500,
+            });
+            freeCash -= txFee;
+            break;
+          }
+        }
+      }
+
       for (const c of candidates) {
         if (committedOpen >= maxOpen || orders.length >= maxOrders) break;
-        // Reserve at least 1 slot for Core Tier-1 signals unless this IS a Core signal
         if (c.tier === 'guard' && committedOpen >= maxOpen - 1) continue;
         if (freeCash < c.spendLamports + txFee * 2n) continue;
 
         const clientId = state.clientId();
-        pendingBuyTier.set(clientId, c.tier);
-        const tr = tracks.get(c.mint)!;
-        if (c.tier === 'core') tr.enteredCore = true;
-        else tr.enteredGuard = true;
+        pendingBuyInfo.set(clientId, { tier: c.tier, mint: c.mint, quoteLamports: c.spendLamports });
+        if (c.tier === 'core' && c.maxTranches > 1) {
+          scalePlans.set(c.mint, {
+            mint: c.mint,
+            startSlot: batch.slot,
+            maxTranches: c.maxTranches,
+            sentTranches: 1,
+            lastSentSlot: batch.slot,
+            entryPrice: c.entryPrice,
+            targetPosLamports: maxPosLamports,
+            sentLamports: c.spendLamports,
+          });
+        }
 
         orders.push({
           side: 'buy',
