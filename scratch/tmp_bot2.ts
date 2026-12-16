@@ -1,0 +1,289 @@
+
+import { runBot, LAMPORTS_PER_SOL, type Batch, type BotState, type OrderInput, type Pubkey } from '../vendor/makefun-bot.ts';
+
+const CFG = {"name":"fast T=7 gHold=8 cap=35%","fastScale":true,"tranches":7,"maxPosFrac":0.35,"scaleWindow":25,"coreHold":200,"guardHold":8,"targetQual":24};
+const MIN_QUAL = 10_000_000n;
+const SAFE_MIN = 11_500_000n;
+
+interface RecentTrade { slot: number; isBuy: boolean; q: bigint; user: Pubkey; price: number; }
+interface MintTrack {
+  mint: Pubkey; creator: Pubkey; createSlot: number; initRt: bigint;
+  bal: Map<Pubkey, bigint>; snipers: Set<Pubkey>; recent: RecentTrade[];
+  enteredCore: boolean; enteredGuard: boolean;
+}
+interface ScalePlan {
+  mint: Pubkey; startSlot: number; maxTranches: number; sentTranches: number;
+  lastSentSlot: number; entryPrice: number; targetPosLamports: bigint; sentLamports: bigint;
+}
+interface OpenMeta {
+  tier: 'core' | 'guard'; openedSlot: number; targetExitSlot: number; bought: bigint; sellAttempts: number;
+}
+
+function priceOf(vq: bigint, vt: bigint): number { return vt <= 0n ? 0 : Number(vq) / Number(vt); }
+
+function makeBot() {
+  const tracks = new Map<Pubkey, MintTrack>();
+  const openMeta = new Map<Pubkey, OpenMeta>();
+  const scalePlans = new Map<Pubkey, ScalePlan>();
+  const pendingBuy = new Map<string, { tier: 'core' | 'guard'; mint: Pubkey; quote: bigint }>();
+  const qualMints = new Set<Pubkey>();
+  let firstTime: number | null = null;
+  let lastTime: number | null = null;
+  let peakEquity = 0n;
+
+  function hmOf(tr: MintTrack, curRt: bigint) {
+    const held = tr.initRt > curRt ? Number(tr.initRt - curRt) : 1;
+    let t1 = 0, t2 = 0, t3 = 0, sn = 0;
+    for (const [w, b] of tr.bal) {
+      const a = Number(b); if (a <= 0) continue;
+      const sh = a / held;
+      if (sh > t1) { t3 = t2; t2 = t1; t1 = sh; } else if (sh > t2) { t3 = t2; t2 = sh; } else if (sh > t3) { t3 = sh; }
+      if (tr.snipers.has(w)) sn += a;
+    }
+    return { top3: t1 + t2 + t3, sn: sn / held, holders: tr.bal.size };
+  }
+
+  function hasPending(state: BotState, mint: Pubkey, side?: 'buy' | 'sell'): boolean {
+    for (const p of state.pending.values()) if (p.order.mint === mint && (!side || p.order.side === side)) return true;
+    return false;
+  }
+
+  function estEquity(state: BotState): bigint {
+    let eq = state.cash;
+    for (const [mint, pos] of state.positions) {
+      const c = state.curves.get(mint);
+      if (!c || c.virtual_token_reserves <= 0n) continue;
+      const q = (pos.token_amount * c.virtual_quote_reserves) / (c.virtual_token_reserves + pos.token_amount);
+      eq += (q * 987n) / 1000n;
+    }
+    return eq;
+  }
+
+  return {
+    onBatch(state: BotState, batch: Batch): OrderInput[] {
+      for (const f of batch.fills) {
+        const pb = pendingBuy.get(f.client_id);
+        if (pb) pendingBuy.delete(f.client_id);
+        if (f.side === 'buy') {
+          if (f.status === 'filled') {
+            const paid = BigInt(f.quote_lamports);
+            const ex = openMeta.get(f.mint);
+            if (ex) {
+              ex.bought += paid;
+            } else {
+              const tier = pb?.tier ?? 'guard';
+              const hold = tier === 'core' ? CFG.coreHold : CFG.guardHold;
+              openMeta.set(f.mint, { tier, openedSlot: f.slot, targetExitSlot: f.slot + hold, bought: paid, sellAttempts: 0 });
+              const tr = tracks.get(f.mint);
+              if (tr) { if (tier === 'core') tr.enteredCore = true; else tr.enteredGuard = true; }
+            }
+          } else if (pb && pb.tier === 'core') {
+            // Reclaim failed/rejected tranche budget
+            const plan = scalePlans.get(f.mint);
+            if (plan) {
+              plan.sentLamports = plan.sentLamports > pb.quote ? plan.sentLamports - pb.quote : 0n;
+              if (plan.sentTranches > 0) plan.sentTranches--;
+            }
+          }
+        } else if (f.side === 'sell' && f.status === 'filled') {
+          const pos = state.positions.get(f.mint);
+          if (!pos || pos.token_amount === 0n) {
+            const meta = openMeta.get(f.mint);
+            if (meta && meta.bought >= MIN_QUAL) qualMints.add(f.mint);
+            openMeta.delete(f.mint);
+            scalePlans.delete(f.mint);
+          }
+        }
+      }
+
+      const active = new Set<Pubkey>();
+      for (const e of batch.events) {
+        if (e.block_time !== null) {
+          if (firstTime === null) firstTime = e.block_time;
+          lastTime = e.block_time;
+        }
+        if (e.event === 'CreateEvent') {
+          tracks.set(e.mint, {
+            mint: e.mint, creator: e.creator, createSlot: e.slot, initRt: BigInt(e.real_token_reserves),
+            bal: new Map(), snipers: new Set(), recent: [], enteredCore: false, enteredGuard: false,
+          });
+        } else if (e.event === 'TradeEvent') {
+          const tr = tracks.get(e.mint); if (!tr) continue;
+          active.add(e.mint);
+          const tok = BigInt(e.token_amount);
+          const prev = tr.bal.get(e.user) ?? 0n;
+          const next = e.is_buy ? prev + tok : (prev > tok ? prev - tok : 0n);
+          if (next > 0n) tr.bal.set(e.user, next); else tr.bal.delete(e.user);
+          if (e.is_buy && e.slot - tr.createSlot <= 2) tr.snipers.add(e.user);
+          tr.recent.push({ slot: e.slot, isBuy: e.is_buy, q: BigInt(e.quote_amount), user: e.user, price: priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)) });
+        }
+      }
+      const cut = batch.slot - 12;
+      for (const mint of active) {
+        const tr = tracks.get(mint)!;
+        let k = 0; while (k < tr.recent.length && tr.recent[k]!.slot < cut) k++;
+        if (k > 0) tr.recent.splice(0, k);
+      }
+
+      const eq = estEquity(state);
+      if (eq > peakEquity) peakEquity = eq;
+      const curDd = peakEquity > 0n ? Number(peakEquity - eq) / Number(peakEquity) : 0;
+
+      const orders: OrderInput[] = [];
+      const maxOrders = state.hello.caps.max_orders_per_batch;
+      const txFee = state.txFeeLamports();
+      let freeCash = state.freeCashLamports();
+
+      // 1. Exits
+      const held = [...state.positions.keys()].sort();
+      for (const mint of held) {
+        if (orders.length >= maxOrders) break;
+        const pos = state.positions.get(mint)!;
+        const c = state.curves.get(mint);
+        if (pos.token_amount <= 0n || !c || c.complete || hasPending(state, mint, 'sell')) continue;
+        const meta = openMeta.get(mint);
+        if (!meta || batch.slot >= meta.targetExitSlot) {
+          if (freeCash >= txFee) {
+            const slip = (meta?.sellAttempts ?? 0) === 0 ? 3500 : 6000;
+            if (meta) meta.sellAttempts++;
+            orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: slip });
+            freeCash -= txFee;
+            scalePlans.delete(mint);
+          }
+        }
+      }
+
+      // 2. Scale-in tranches (fast consecutive or sequential depending on CFG.fastScale)
+      for (const mint of [...scalePlans.keys()].sort()) {
+        if (orders.length >= maxOrders) break;
+        const plan = scalePlans.get(mint)!;
+        const c = state.curves.get(mint);
+        if (!c || c.complete || batch.slot - plan.startSlot > CFG.scaleWindow || plan.sentTranches >= plan.maxTranches) {
+          scalePlans.delete(mint);
+          continue;
+        }
+        if (curDd >= 0.22) continue;
+        if (batch.slot <= plan.lastSentSlot) continue;
+        if (!CFG.fastScale && hasPending(state, mint)) continue;
+        if (hasPending(state, mint, 'sell')) continue;
+        if (c.real_quote_reserves > 78n * LAMPORTS_PER_SOL) continue;
+        const curP = priceOf(c.virtual_quote_reserves, c.virtual_token_reserves);
+        if (plan.entryPrice > 0 && curP > plan.entryPrice * 1.12) continue;
+        // Must have position or pending buy (so we don't exceed max_open_positions)
+        if (!state.positions.has(mint) && !hasPending(state, mint, 'buy')) {
+          scalePlans.delete(mint);
+          continue;
+        }
+        const maxBuy = (state.maxBuyLamports(mint) * 96n) / 100n;
+        const room = plan.targetPosLamports > plan.sentLamports ? plan.targetPosLamports - plan.sentLamports : 0n;
+        const spend = maxBuy < room ? maxBuy : room;
+        if (spend < SAFE_MIN || freeCash < spend + txFee * 2n) continue;
+        const cid = state.clientId();
+        pendingBuy.set(cid, { tier: 'core', mint, quote: spend });
+        plan.sentTranches++;
+        plan.sentLamports += spend;
+        plan.lastSentSlot = batch.slot;
+        orders.push({ side: 'buy', client_id: cid, mint, quote_lamports: spend, max_slippage_bps: 900 });
+        freeCash -= spend + txFee;
+      }
+
+      // 3. New entries
+      const maxOpen = state.hello.caps.max_open_positions;
+      let committed = state.committedPositionCount();
+      if (committed >= maxOpen || orders.length >= maxOrders) return orders;
+
+      const elapsedSec = firstTime !== null && lastTime !== null ? lastTime - firstTime : 0;
+      const needGuard = qualMints.size + openMeta.size < CFG.targetQual;
+      const urgentGuard = needGuard && elapsedSec >= 13500;
+      const maxPosLamports = (eq * BigInt(Math.round(CFG.maxPosFrac * 1000))) / 1000n;
+
+      const cands: { mint: Pubkey; tier: 'core' | 'guard'; score: number; spend: bigint; slip: number; maxTranches: number; entryPrice: number }[] = [];
+      for (const mint of [...active].sort()) {
+        if (state.positions.has(mint) || hasPending(state, mint) || scalePlans.has(mint)) continue;
+        const tr = tracks.get(mint);
+        const c = state.curves.get(mint);
+        if (!tr || !c || c.complete || tr.recent.length === 0) continue;
+        const age = batch.slot - tr.createSlot;
+        const rq = c.real_quote_reserves;
+        const maxBuy = (state.maxBuyLamports(mint) * 98n) / 100n;
+        if (maxBuy < SAFE_MIN) continue;
+
+        let sell3 = 0n, buy3 = 0n, maxP6 = 0, curP = 0;
+        const bu3 = new Set<Pubkey>();
+        for (let i = tr.recent.length - 1; i >= 0; i--) {
+          const r = tr.recent[i]!;
+          const dt = batch.slot - r.slot;
+          if (i === tr.recent.length - 1) curP = r.price;
+          if (dt <= 6 && r.price > maxP6) maxP6 = r.price;
+          if (dt <= 3) {
+            if (r.isBuy) { buy3 += r.q; bu3.add(r.user); } else sell3 += r.q;
+          }
+          if (dt > 6) break;
+        }
+        const drop6 = maxP6 > 0 ? 1 - curP / maxP6 : 1;
+
+        if (
+          !tr.enteredCore &&
+          age >= 150 &&
+          rq >= 8n * LAMPORTS_PER_SOL &&
+          rq <= 80n * LAMPORTS_PER_SOL &&
+          bu3.size >= 3 &&
+          sell3 >= 1_500_000_000n &&
+          drop6 <= 0.14
+        ) {
+          const hm = hmOf(tr, c.real_token_reserves);
+          if (hm.top3 <= 0.32 && hm.sn <= 0.15) {
+            const spend = maxBuy > maxPosLamports ? maxPosLamports : maxBuy;
+            if (spend >= SAFE_MIN) {
+              const effT = curDd >= 0.22 ? 1 : (curDd >= 0.14 ? Math.min(2, CFG.tranches) : CFG.tranches);
+              cands.push({
+                mint, tier: 'core', score: 100 + Number(rq) / 1e9 + (1 - hm.top3) * 10 + bu3.size,
+                spend, slip: 900, maxTranches: effT, entryPrice: curP,
+              });
+              continue;
+            }
+          }
+        }
+
+        if (needGuard && !tr.enteredCore && !tr.enteredGuard) {
+          const relaxedAbsorb =
+            age >= 60 && rq >= 2n * LAMPORTS_PER_SOL && rq <= 75n * LAMPORTS_PER_SOL &&
+            bu3.size >= 2 && sell3 >= 400_000_000n && drop6 <= 0.14;
+          const fallback =
+            urgentGuard && age >= 30 && rq >= 1_500_000_000n && rq <= 75n * LAMPORTS_PER_SOL &&
+            bu3.size >= 1 && buy3 >= 150_000_000n && drop6 <= 0.08;
+          if (relaxedAbsorb || fallback) {
+            const hm = hmOf(tr, c.real_token_reserves);
+            if (hm.top3 <= (fallback ? 0.50 : 0.42) && hm.sn <= (fallback ? 0.30 : 0.25) && hm.holders >= 12) {
+              cands.push({
+                mint, tier: 'guard', score: (relaxedAbsorb ? 20 : 5) + (1 - hm.top3) * 5,
+                spend: SAFE_MIN, slip: 700, maxTranches: 1, entryPrice: curP,
+              });
+            }
+          }
+        }
+      }
+
+      cands.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0));
+      for (const c of cands) {
+        if (committed >= maxOpen || orders.length >= maxOrders) break;
+        if (c.tier === 'guard' && committed >= maxOpen - 1) continue;
+        if (freeCash < c.spend + txFee * 2n) continue;
+        const cid = state.clientId();
+        pendingBuy.set(cid, { tier: c.tier, mint: c.mint, quote: c.spend });
+        if (c.tier === 'core' && c.maxTranches > 1) {
+          scalePlans.set(c.mint, {
+            mint: c.mint, startSlot: batch.slot, maxTranches: c.maxTranches,
+            sentTranches: 1, lastSentSlot: batch.slot, entryPrice: c.entryPrice,
+            targetPosLamports: maxPosLamports, sentLamports: c.spend,
+          });
+        }
+        orders.push({ side: 'buy', client_id: cid, mint: c.mint, quote_lamports: c.spend, max_slippage_bps: c.slip });
+        freeCash -= c.spend + txFee;
+        committed++;
+      }
+      return orders;
+    },
+  };
+}
+await runBot(makeBot());
